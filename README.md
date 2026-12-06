@@ -43,7 +43,13 @@ if (n == TOSLINK_RX_GAP) {
 
 Each end uses one HP UART (`uart_port`, default UART1) and one task. `toslink_tx_write()` and `toslink_rx_read()` behave like `uart_write_bytes()` and `uart_read_bytes()`. `toslink_tx_wait_done()` waits until written data is on its way, and `toslink_rx_available()` tells how much can be read now.
 
-Delivery is best effort: there are no acknowledgements or retransmissions on a simplex link. A frame lost to a disturbance removes its bytes from the stream. `toslink_rx_read()` stops right before the missing data and returns `TOSLINK_RX_GAP` on the next call. Received bytes are never corrupted. Like over a UART, give messages their own framing (a delimiter or length prefix, and a checksum if needed) so the reader can resynchronise after a gap. `toslink_rx_get_stats()` counts lost frames and errors. Don't rely on delivery for critical commands. This kind of link is useful for receiving regular updates or idempotent commands.
+## Delivery is best effort
+1. There are no acknowledgements or retransmissions on a simplex link. A frame lost to a disturbance removes its bytes from the stream.  
+2. `toslink_rx_read()` stops right before the missing data and returns `TOSLINK_RX_GAP` on the next call.  
+3. Received bytes are never corrupted.  
+4. Like over a UART, give messages their own framing (a delimiter or length prefix, and a checksum if needed) so the reader can resynchronise after a gap.  
+5. `toslink_rx_get_stats()` counts lost frames and errors.  
+6. **Don't rely on delivery for critical commands.** This kind of link is useful for receiving regular updates or idempotent commands.
 
 The transmitter packs whatever is waiting into a frame, up to `max_frame_payload` bytes (default 64). Small writes go out at once in small frames; a saturated link sends full frames. A lost frame costs at most `max_frame_payload` bytes.
 
