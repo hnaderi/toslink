@@ -11,15 +11,13 @@ FetchContent_MakeAvailable(unity)
 set(COMPONENT_DIR ${CMAKE_CURRENT_LIST_DIR}/../..)
 enable_testing()
 
-# One executable per protocol configuration.
 function(toslink_test name)
-    add_executable(${name} test_proto.c ${COMPONENT_DIR}/src/toslink_proto.c)
+    add_executable(${name} ${name}.c ${ARGN})
     target_include_directories(${name} PRIVATE ${COMPONENT_DIR}/include ${COMPONENT_DIR}/priv_include)
-    target_compile_definitions(${name} PRIVATE ${ARGN})
     target_compile_options(${name} PRIVATE -std=c11 -Wall -Wextra -Werror)
     target_link_libraries(${name} PRIVATE unity)
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
-toslink_test(test_proto)
-toslink_test(test_proto_max_payload CONFIG_TOSLINK_MAX_PAYLOAD=255)
+toslink_test(test_proto ${COMPONENT_DIR}/src/toslink_proto.c)
+toslink_test(test_rxbuf ${COMPONENT_DIR}/src/toslink_rxbuf.c)

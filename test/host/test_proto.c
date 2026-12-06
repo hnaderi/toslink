@@ -4,14 +4,21 @@
 
 #define MAX_RUN 3
 
+typedef struct {
+    uint8_t len;
+    uint8_t data[TOSLINK_FRAME_MAX];
+} payload_t;
+
 static toslink_parser_t s_p;
-static toslink_msg_t s_last;
+static payload_t s_last;
+static uint8_t s_last_lost;
 static int s_got;
 
 void setUp(void)
 {
     memset(&s_p, 0, sizeof(s_p));
     memset(&s_last, 0, sizeof(s_last));
+    s_last_lost = 0;
     s_got = 0;
 }
 
@@ -20,9 +27,11 @@ void tearDown(void) {}
 static void feed(const uint8_t *b, size_t n)
 {
     for (size_t i = 0; i < n; i++) {
-        toslink_msg_t m;
-        if (toslink_parser_feed(&s_p, b[i], &m)) {
-            s_last = m;
+        toslink_frame_t f;
+        if (toslink_parser_feed(&s_p, b[i], &f)) {
+            s_last.len = f.len;
+            memcpy(s_last.data, f.data, f.len);
+            s_last_lost = f.lost;
             s_got++;
         }
     }
@@ -36,21 +45,25 @@ static void idle(int n)
     }
 }
 
-static toslink_msg_t make_msg(uint8_t cmd, uint8_t len, uint8_t fill)
+static payload_t make_payload(uint8_t len, uint8_t fill)
 {
-    toslink_msg_t m = {.cmd = cmd, .len = len};
+    payload_t m = {.len = len};
     for (int i = 0; i < len; i++) {
-        m.payload[i] = (uint8_t)(fill + i * 31);
+        m.data[i] = (uint8_t)(fill + i * 31);
     }
     return m;
 }
 
-static void assert_msg_equal(const toslink_msg_t *want, const toslink_msg_t *got)
+static size_t encode(uint8_t seq, const payload_t *m, uint8_t *out)
 {
-    TEST_ASSERT_EQUAL_UINT8(want->cmd, got->cmd);
+    return toslink_encode(seq, m->data, m->len, out);
+}
+
+static void assert_payload_equal(const payload_t *want, const payload_t *got)
+{
     TEST_ASSERT_EQUAL_UINT8(want->len, got->len);
     if (want->len) {
-        TEST_ASSERT_EQUAL_UINT8_ARRAY(want->payload, got->payload, want->len);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(want->data, got->data, want->len);
     }
 }
 
@@ -167,17 +180,15 @@ static void test_crc_matches_reference_vector(void)
 static void test_encode_layout_and_length_limit(void)
 {
     uint8_t out[TOSLINK_MAX_WIRE];
-    toslink_msg_t m = make_msg(1, TOSLINK_MAX_PAYLOAD, 0);
-    TEST_ASSERT_EQUAL_size_t(TOSLINK_MAX_WIRE, toslink_encode(0, &m, out));
+    const payload_t m = make_payload(TOSLINK_FRAME_MAX, 0);
+    TEST_ASSERT_EQUAL_size_t(TOSLINK_MAX_WIRE, encode(0, &m, out));
     for (int i = 0; i < TOSLINK_PRE_LEN; i++) {
         TEST_ASSERT_EQUAL_HEX8(TOSLINK_SYM_PRE, out[i]);
     }
     TEST_ASSERT_EQUAL_HEX8(TOSLINK_SYM_SOF, out[TOSLINK_PRE_LEN]);
 
-#if TOSLINK_MAX_PAYLOAD < 255
-    m.len = TOSLINK_MAX_PAYLOAD + 1;
-    TEST_ASSERT_EQUAL_size_t(0, toslink_encode(0, &m, out));
-#endif
+    static const uint8_t big[TOSLINK_FRAME_MAX + 1];
+    TEST_ASSERT_EQUAL_size_t(0, toslink_encode(0, big, sizeof(big), out));
 }
 
 /* ---- parser ---- */
@@ -186,11 +197,11 @@ static void test_round_trip_all_lengths_and_seqs(void)
 {
     uint8_t buf[TOSLINK_MAX_WIRE];
     for (int s = 0; s < 512; s++) {
-        const toslink_msg_t m = make_msg((uint8_t)(255 - s), (uint8_t)(s % (TOSLINK_MAX_PAYLOAD + 1)), (uint8_t)s);
-        feed(buf, toslink_encode((uint8_t)s, &m, buf));
+        const payload_t m = make_payload((uint8_t)(s % (TOSLINK_FRAME_MAX + 1)), (uint8_t)s);
+        feed(buf, encode((uint8_t)s, &m, buf));
         idle(3);
         TEST_ASSERT_EQUAL_INT(s + 1, s_got);
-        assert_msg_equal(&m, &s_last);
+        assert_payload_equal(&m, &s_last);
     }
     TEST_ASSERT_EQUAL_UINT32(0, s_p.stats.frames_lost);
 }
@@ -199,8 +210,8 @@ static void test_back_to_back_frames_without_idle(void)
 {
     uint8_t buf[TOSLINK_MAX_WIRE];
     for (int s = 0; s < 20; s++) {
-        const toslink_msg_t m = make_msg((uint8_t)s, (uint8_t)(s % (TOSLINK_MAX_PAYLOAD + 1)), (uint8_t)s);
-        feed(buf, toslink_encode((uint8_t)s, &m, buf));
+        const payload_t m = make_payload((uint8_t)(s % (TOSLINK_FRAME_MAX + 1)), (uint8_t)s);
+        feed(buf, encode((uint8_t)s, &m, buf));
         TEST_ASSERT_EQUAL_INT(s + 1, s_got);
     }
 }
@@ -215,8 +226,8 @@ static void test_idle_stream_yields_nothing(void)
 static void test_every_single_bit_error_in_frame_is_rejected(void)
 {
     uint8_t buf[TOSLINK_MAX_WIRE], bad[TOSLINK_MAX_WIRE];
-    const toslink_msg_t m = make_msg(0x42, TOSLINK_MAX_PAYLOAD < 5 ? TOSLINK_MAX_PAYLOAD : 5, 1);
-    const size_t n = toslink_encode(7, &m, buf);
+    const payload_t m = make_payload(5, 1);
+    const size_t n = encode(7, &m, buf);
     for (size_t pos = TOSLINK_PRE_LEN; pos < n; pos++) {
         for (int bit = 0; bit < 8; bit++) {
             memcpy(bad, buf, n);
@@ -230,7 +241,7 @@ static void test_every_single_bit_error_in_frame_is_rejected(void)
 
 static void test_bad_crc_is_counted_and_dropped(void)
 {
-    const uint8_t raw[] = {1, 0, 0x10, 0xAA, 0x12, 0x34}; /* LEN SEQ CMD PAYLOAD CRC(wrong) */
+    const uint8_t raw[] = {1, 0, 0xAA, 0x12, 0x34}; /* LEN SEQ PAYLOAD CRC(wrong) */
     uint8_t buf[TOSLINK_MAX_WIRE];
     feed(buf, raw_frame(raw, sizeof(raw), buf));
     idle(3);
@@ -242,34 +253,34 @@ static void test_resyncs_after_truncated_frame(void)
 {
     uint8_t buf[TOSLINK_MAX_WIRE];
     const uint8_t junk[] = {0x00, 0xFF, 0x12};
-    const toslink_msg_t m = make_msg(1, 0, 0);
-    const size_t n = toslink_encode(8, &m, buf);
+    const payload_t m = make_payload(0, 0);
+    const size_t n = encode(8, &m, buf);
     feed(buf, n - 2);
     feed(junk, sizeof(junk));
     feed(buf, n);
     idle(4);
     TEST_ASSERT_EQUAL_INT(1, s_got);
     TEST_ASSERT_EQUAL_UINT32(1, s_p.stats.symbol_errors);
-    assert_msg_equal(&m, &s_last);
+    assert_payload_equal(&m, &s_last);
 }
 
 static void test_frame_cut_by_next_preamble_still_delivers_next(void)
 {
     uint8_t a[TOSLINK_MAX_WIRE], b[TOSLINK_MAX_WIRE];
-    const toslink_msg_t ma = make_msg(1, TOSLINK_MAX_PAYLOAD, 1), mb = make_msg(2, 1, 2);
-    const size_t na = toslink_encode(0, &ma, a);
-    const size_t nb = toslink_encode(1, &mb, b);
+    const payload_t ma = make_payload(TOSLINK_FRAME_MAX, 1), mb = make_payload(1, 2);
+    const size_t na = encode(0, &ma, a);
+    const size_t nb = encode(1, &mb, b);
     feed(a, na - 6);
     feed(b, nb);
     TEST_ASSERT_EQUAL_INT(1, s_got);
-    assert_msg_equal(&mb, &s_last);
+    assert_payload_equal(&mb, &s_last);
 }
 
 static void test_sof_needs_preamble(void)
 {
     uint8_t buf[TOSLINK_MAX_WIRE];
-    const toslink_msg_t m = make_msg(1, 1, 3);
-    const size_t n = toslink_encode(9, &m, buf);
+    const payload_t m = make_payload(1, 3);
+    const size_t n = encode(9, &m, buf);
     const size_t skip = TOSLINK_PRE_LEN - (TOSLINK_PRE_MIN_SEEN - 1);
     idle(3);
     feed(buf + skip, n - skip);
@@ -279,34 +290,24 @@ static void test_sof_needs_preamble(void)
     TEST_ASSERT_EQUAL_INT(1, s_got);
 }
 
-#if TOSLINK_MAX_PAYLOAD < 255
-static void test_oversize_length_field_is_rejected(void)
-{
-    const uint8_t raw[] = {TOSLINK_MAX_PAYLOAD + 1, 0, 0};
-    uint8_t buf[TOSLINK_MAX_WIRE];
-    feed(buf, raw_frame(raw, sizeof(raw), buf));
-    TEST_ASSERT_EQUAL_UINT32(1, s_p.stats.symbol_errors);
-    TEST_ASSERT_FALSE(s_p.in_frame);
-}
-#endif
-
 static void test_seq_gaps_count_as_lost(void)
 {
     uint8_t buf[TOSLINK_MAX_WIRE];
-    const toslink_msg_t m = make_msg(1, 1, 1);
+    const payload_t m = make_payload(1, 1);
     const uint8_t seqs[] = {250, 251, 254, 255, 3};
     for (size_t i = 0; i < sizeof(seqs); i++) {
-        feed(buf, toslink_encode(seqs[i], &m, buf));
+        feed(buf, encode(seqs[i], &m, buf));
     }
     TEST_ASSERT_EQUAL_INT(5, s_got);
+    TEST_ASSERT_EQUAL_UINT8(3, s_last_lost); /* 0, 1 and 2 after 255 */
     TEST_ASSERT_EQUAL_UINT32(2 + 3, s_p.stats.frames_lost);
 }
 
 static void test_reset_drops_partial_frame(void)
 {
     uint8_t buf[TOSLINK_MAX_WIRE];
-    const toslink_msg_t m = make_msg(1, TOSLINK_MAX_PAYLOAD, 1);
-    const size_t n = toslink_encode(0, &m, buf);
+    const payload_t m = make_payload(TOSLINK_FRAME_MAX, 1);
+    const size_t n = encode(0, &m, buf);
     feed(buf, n - 3);
     toslink_parser_reset(&s_p);
     feed(buf + n - 3, 3);
@@ -369,8 +370,8 @@ static void test_receiver_starting_at_any_bit_offset_gets_the_frame(void)
     memset(&bytes[nb], TOSLINK_SYM_IDLE, 8);
     nb += 8;
     const size_t frame_start = nb;
-    const toslink_msg_t m = make_msg(0x5A, TOSLINK_MAX_PAYLOAD < 16 ? TOSLINK_MAX_PAYLOAD : 16, 9);
-    nb += toslink_encode(3, &m, &bytes[nb]);
+    const payload_t m = make_payload(16, 9);
+    nb += encode(3, &m, &bytes[nb]);
     memset(&bytes[nb], TOSLINK_SYM_IDLE, 16);
     nb += 16;
 
@@ -384,7 +385,7 @@ static void test_receiver_starting_at_any_bit_offset_gets_the_frame(void)
             setUp();
             feed(rx, uart_receive(bits, nbits, off, mode == 0, rx));
             TEST_ASSERT_EQUAL_INT_MESSAGE(1, s_got, mode ? "level after error" : "edge after error");
-            assert_msg_equal(&m, &s_last);
+            assert_payload_equal(&m, &s_last);
         }
     }
 }
@@ -422,8 +423,8 @@ static void test_link_stays_up_on_frames_and_goes_down_after_timeout(void)
 {
     toslink_link_t l = {0};
     uint8_t buf[TOSLINK_MAX_WIRE];
-    const toslink_msg_t m = make_msg(1, TOSLINK_MAX_PAYLOAD, 1);
-    const size_t n = toslink_encode(0, &m, buf);
+    const payload_t m = make_payload(TOSLINK_FRAME_MAX, 1);
+    const size_t n = encode(0, &m, buf);
 
     link_idle(&l, TOSLINK_LINK_UP_RUN);
     TEST_ASSERT_EQUAL(TOSLINK_LINK_UP, toslink_link_poll(&l, 0, TIMEOUT_US));
@@ -491,9 +492,6 @@ int main(void)
     RUN_TEST(test_resyncs_after_truncated_frame);
     RUN_TEST(test_frame_cut_by_next_preamble_still_delivers_next);
     RUN_TEST(test_sof_needs_preamble);
-#if TOSLINK_MAX_PAYLOAD < 255
-    RUN_TEST(test_oversize_length_field_is_rejected);
-#endif
     RUN_TEST(test_seq_gaps_count_as_lost);
     RUN_TEST(test_reset_drops_partial_frame);
     RUN_TEST(test_receiver_starting_at_any_bit_offset_gets_the_frame);

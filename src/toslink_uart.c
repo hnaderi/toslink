@@ -46,3 +46,12 @@ esp_err_t toslink_task_create(TaskFunction_t fn, const char *name, int stack, vo
                                                   core < 0 ? tskNO_AFFINITY : (BaseType_t)core);
     return ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
+
+TickType_t toslink_ticks_left(TickType_t start, TickType_t wait)
+{
+    if (wait == portMAX_DELAY) {
+        return portMAX_DELAY;
+    }
+    const TickType_t elapsed = xTaskGetTickCount() - start;
+    return elapsed < wait ? wait - elapsed : 0;
+}

@@ -40,12 +40,6 @@ bool toslink_symbol_valid(uint8_t sym)
            toslink_decode_symbol(sym) >= 0;
 }
 
-/* unsigned: with a 255 maximum a uint8_t comparison is always true and warns. */
-static bool len_ok(unsigned len)
-{
-    return len <= TOSLINK_MAX_PAYLOAD;
-}
-
 uint16_t toslink_crc16(const uint8_t *data, size_t len)
 {
     uint16_t crc = 0xFFFF;
@@ -77,16 +71,16 @@ size_t toslink_encode_bytes(const uint8_t *raw, size_t n, uint8_t *out)
     return o;
 }
 
-size_t toslink_encode(uint8_t seq, const toslink_msg_t *msg, uint8_t *out)
+size_t toslink_encode(uint8_t seq, const uint8_t *payload, size_t len, uint8_t *out)
 {
-    if (!len_ok(msg->len)) {
+    if (len > TOSLINK_FRAME_MAX) {
         return 0;
     }
 
-    uint8_t raw[TOSLINK_MAX_RAW] = {msg->len, seq, msg->cmd};
+    uint8_t raw[TOSLINK_MAX_RAW] = {(uint8_t)len, seq};
     size_t r = TOSLINK_HDR_LEN;
-    memcpy(&raw[r], msg->payload, msg->len);
-    r += msg->len;
+    memcpy(&raw[r], payload, len);
+    r += len;
     const uint16_t crc = toslink_crc16(raw, r);
     raw[r++] = (uint8_t)(crc >> 8);
     raw[r++] = (uint8_t)crc;
@@ -102,7 +96,7 @@ void toslink_parser_reset(toslink_parser_t *p)
     p->pre_seen = 0;
 }
 
-static bool finish_frame(toslink_parser_t *p, toslink_msg_t *out)
+static bool finish_frame(toslink_parser_t *p, toslink_frame_t *out)
 {
     const size_t body = TOSLINK_HDR_LEN + p->raw[0];
     const uint16_t crc = (uint16_t)((p->raw[body] << 8) | p->raw[body + 1]);
@@ -112,20 +106,18 @@ static bool finish_frame(toslink_parser_t *p, toslink_msg_t *out)
     }
 
     const uint8_t seq = p->raw[1];
-    if (p->have_seq) {
-        p->stats.frames_lost += (uint8_t)(seq - p->next_seq); /* gaps over 255 frames are undercounted */
-    }
+    out->lost = p->have_seq ? (uint8_t)(seq - p->next_seq) : 0; /* gaps of 256+ frames are undercounted */
+    p->stats.frames_lost += out->lost;
     p->have_seq = true;
     p->next_seq = (uint8_t)(seq + 1);
     p->stats.frames_ok++;
 
+    out->data = &p->raw[TOSLINK_HDR_LEN];
     out->len = p->raw[0];
-    out->cmd = p->raw[2];
-    memcpy(out->payload, &p->raw[TOSLINK_HDR_LEN], out->len);
     return true;
 }
 
-bool toslink_parser_feed(toslink_parser_t *p, uint8_t sym, toslink_msg_t *out)
+bool toslink_parser_feed(toslink_parser_t *p, uint8_t sym, toslink_frame_t *out)
 {
     if (!p->in_frame) {
         if (sym == TOSLINK_SYM_PRE) {
@@ -162,11 +154,6 @@ bool toslink_parser_feed(toslink_parser_t *p, uint8_t sym, toslink_msg_t *out)
     p->raw[p->got++] = (uint8_t)(p->acc >> p->nbits);
 
     if (p->got == 1) {
-        if (!len_ok(p->raw[0])) {
-            p->stats.symbol_errors++;
-            p->in_frame = false;
-            return false;
-        }
         p->total = (uint16_t)(TOSLINK_HDR_LEN + p->raw[0] + TOSLINK_CRC_LEN);
     }
     if (p->got < p->total) {

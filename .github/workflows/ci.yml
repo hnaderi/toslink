@@ -33,7 +33,7 @@ jobs:
       matrix:
         idf: [v5.5, v6.0, v6.1]
         target: [esp32, esp32s2, esp32s3, esp32c3]
-        config: [tx, rx_max_payload, tx_soak]
+        config: [tx, rx, tx_soak]
     steps:
       # IDF names components after their directory, so it must match the component name.
       - uses: actions/checkout@v4

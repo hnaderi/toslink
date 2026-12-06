@@ -1,6 +1,6 @@
 /*
- * The hardware UART does the bit-level work; the task only feeds bytes to the
- * parser and the link monitor.
+ * The hardware UART does the bit-level work; the task feeds line bytes to the
+ * parser and the link monitor, and frame payloads to the read buffer.
  *
  * The RX FIFO full threshold is lowered from the driver's 120 (of 128) to 64:
  * at 1 Mbaud the default leaves only 80 us to service the interrupt before an
@@ -14,6 +14,7 @@
 #include "freertos/semphr.h"
 #include "toslink.h"
 #include "toslink_proto.h"
+#include "toslink_rxbuf.h"
 #include "toslink_uart.h"
 
 static const char *TAG = "toslink_rx";
@@ -29,11 +30,14 @@ struct toslink_rx {
     volatile bool stop;
     TickType_t read_timeout;
     int64_t link_timeout_us;
-    toslink_rx_msg_cb_t on_message;
     toslink_rx_link_cb_t on_link;
     void *user_ctx;
     toslink_parser_t parser; /* written only by the RX task */
     toslink_link_t link;
+    SemaphoreHandle_t lock; /* guards buf and parser.stats.rx_buffer_overflows */
+    SemaphoreHandle_t data_ready;
+    toslink_rxbuf_t buf;
+    uint8_t storage[];
 };
 
 static void drain_events(toslink_rx_handle_t rx)
@@ -68,10 +72,24 @@ static void poll_link(toslink_rx_handle_t rx)
     if (ev == TOSLINK_LINK_DOWN) {
         rx->parser.stats.link_losses++;
         toslink_parser_reset(&rx->parser);
+        /* The transmitter may have restarted, which resets its seq, so seq gaps cannot be trusted here. */
+        xSemaphoreTake(rx->lock, portMAX_DELAY);
+        toslink_rxbuf_mark_gap(&rx->buf);
+        xSemaphoreGive(rx->lock);
     }
     if (rx->on_link) {
         rx->on_link(ev == TOSLINK_LINK_UP, rx->user_ctx);
     }
+}
+
+static void deliver(toslink_rx_handle_t rx, const toslink_frame_t *f)
+{
+    xSemaphoreTake(rx->lock, portMAX_DELAY);
+    if (!toslink_rxbuf_push(&rx->buf, f->data, f->len, f->lost > 0)) {
+        rx->parser.stats.rx_buffer_overflows++;
+    }
+    xSemaphoreGive(rx->lock);
+    xSemaphoreGive(rx->data_ready);
 }
 
 static void rx_task(void *arg)
@@ -84,9 +102,9 @@ static void rx_task(void *arg)
         const int n = uart_read_bytes(rx->port, buf, sizeof(buf), rx->read_timeout);
         for (int i = 0; i < n; i++) {
             toslink_link_symbol(&rx->link, toslink_symbol_valid(buf[i]));
-            toslink_msg_t msg;
-            if (toslink_parser_feed(&rx->parser, buf[i], &msg)) {
-                rx->on_message(&msg, rx->user_ctx);
+            toslink_frame_t frame;
+            if (toslink_parser_feed(&rx->parser, buf[i], &frame)) {
+                deliver(rx, &frame);
             }
         }
         drain_events(rx);
@@ -96,15 +114,28 @@ static void rx_task(void *arg)
     vTaskDelete(NULL);
 }
 
+static void rx_free(toslink_rx_handle_t rx)
+{
+    SemaphoreHandle_t sems[] = {rx->done, rx->lock, rx->data_ready};
+    for (size_t i = 0; i < sizeof(sems) / sizeof(sems[0]); i++) {
+        if (sems[i]) {
+            vSemaphoreDelete(sems[i]);
+        }
+    }
+    free(rx);
+}
+
 esp_err_t toslink_rx_new(const toslink_rx_config_t *cfg, toslink_rx_handle_t *ret_rx)
 {
-    ESP_RETURN_ON_FALSE(cfg && ret_rx && cfg->on_message && cfg->task_stack > 0 && cfg->link_timeout_ms > 0,
+    /* Smaller than a full frame would drop every such frame. */
+    ESP_RETURN_ON_FALSE(cfg && ret_rx && cfg->task_stack > 0 && cfg->buffer_size >= TOSLINK_FRAME_MAX &&
+                            cfg->link_timeout_ms > 0,
                         ESP_ERR_INVALID_ARG, TAG, "bad config");
 
-    toslink_rx_handle_t rx = calloc(1, sizeof(*rx));
+    toslink_rx_handle_t rx = calloc(1, sizeof(*rx) + (size_t)cfg->buffer_size);
     ESP_RETURN_ON_FALSE(rx, ESP_ERR_NO_MEM, TAG, "no mem");
+    toslink_rxbuf_init(&rx->buf, rx->storage, (uint32_t)cfg->buffer_size);
     rx->port = cfg->uart_port;
-    rx->on_message = cfg->on_message;
     rx->on_link = cfg->on_link;
     rx->user_ctx = cfg->user_ctx;
     rx->link_timeout_us = (int64_t)cfg->link_timeout_ms * 1000;
@@ -113,9 +144,11 @@ esp_err_t toslink_rx_new(const toslink_rx_config_t *cfg, toslink_rx_handle_t *re
         rx->read_timeout = 1;
     }
     rx->done = xSemaphoreCreateBinary();
+    rx->lock = xSemaphoreCreateMutex();
+    rx->data_ready = xSemaphoreCreateBinary();
 
     esp_err_t ret;
-    ESP_GOTO_ON_FALSE(rx->done, ESP_ERR_NO_MEM, err, TAG, "no mem");
+    ESP_GOTO_ON_FALSE(rx->done && rx->lock && rx->data_ready, ESP_ERR_NO_MEM, err, TAG, "no mem");
     ESP_GOTO_ON_ERROR(
         toslink_uart_open(TOSLINK_DIR_RX, cfg->uart_port, cfg->pin, cfg->invert, RX_RINGBUF_LEN, &rx->events), err, TAG,
         "uart");
@@ -131,10 +164,7 @@ esp_err_t toslink_rx_new(const toslink_rx_config_t *cfg, toslink_rx_handle_t *re
 err_uart:
     uart_driver_delete(cfg->uart_port); /* also deletes the event queue */
 err:
-    if (rx->done) {
-        vSemaphoreDelete(rx->done);
-    }
-    free(rx);
+    rx_free(rx);
     return ret;
 }
 
@@ -144,15 +174,53 @@ esp_err_t toslink_rx_del(toslink_rx_handle_t rx)
     rx->stop = true;
     xSemaphoreTake(rx->done, portMAX_DELAY);
     uart_driver_delete(rx->port);
-    vSemaphoreDelete(rx->done);
-    free(rx);
+    rx_free(rx);
     return ESP_OK;
+}
+
+int toslink_rx_read(toslink_rx_handle_t rx, void *buf, size_t len, TickType_t wait)
+{
+    if (!rx || (!buf && len > 0)) {
+        return -1;
+    }
+    const TickType_t start = xTaskGetTickCount();
+    size_t got = 0;
+    while (got < len) {
+        xSemaphoreTake(rx->lock, portMAX_DELAY);
+        const bool gap_after_data = got > 0 && toslink_rxbuf_at_gap(&rx->buf); /* reported on the next call */
+        const int n = gap_after_data ? 0 : toslink_rxbuf_read(&rx->buf, (uint8_t *)buf + got, len - got);
+        xSemaphoreGive(rx->lock);
+        if (gap_after_data) {
+            break;
+        }
+        if (n == TOSLINK_RXBUF_GAP) {
+            return TOSLINK_RX_GAP;
+        }
+        got += (size_t)n;
+        const TickType_t left = toslink_ticks_left(start, wait);
+        if (got == len || left == 0) {
+            break;
+        }
+        xSemaphoreTake(rx->data_ready, left);
+    }
+    return (int)got;
+}
+
+size_t toslink_rx_available(toslink_rx_handle_t rx)
+{
+    if (!rx) {
+        return 0;
+    }
+    xSemaphoreTake(rx->lock, portMAX_DELAY);
+    const size_t n = toslink_rxbuf_readable(&rx->buf);
+    xSemaphoreGive(rx->lock);
+    return n;
 }
 
 esp_err_t toslink_rx_get_stats(toslink_rx_handle_t rx, toslink_rx_stats_t *out)
 {
     ESP_RETURN_ON_FALSE(rx && out, ESP_ERR_INVALID_ARG, TAG, "bad arg");
-    /* Fields are 32-bit and written only by the RX task: each is consistent, the set may be a few bytes apart. */
+    /* Fields are 32-bit and written only by the RX task: each is consistent, the set may be a few frames apart. */
     *out = rx->parser.stats;
     return ESP_OK;
 }

@@ -1,5 +1,5 @@
 {
-  description = "toslink: one-way message link over Toslink for ESP-IDF";
+  description = "toslink: one-way byte stream over Toslink for ESP-IDF";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

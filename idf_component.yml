@@ -1,5 +1,5 @@
-version: "0.1.0"
-description: "One-way message link over Toslink optical modules (TOTX/TORX) using a continuous DC-balanced UART stream"
+version: "0.2.0"
+description: "One-way UART-like byte stream over Toslink optical modules (TOTX/TORX) using a continuous DC-balanced line"
 url: "https://github.com/hnaderi/toslink"
 repository: "https://github.com/hnaderi/toslink.git"
 issues: "https://github.com/hnaderi/toslink/issues"

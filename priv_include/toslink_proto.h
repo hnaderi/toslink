@@ -6,7 +6,7 @@
  * 10-bit UART frame is 30-70 % high, and data symbols never hold a level
  * longer than 3 bit times (the preamble 5).
  *
- *   ..IDLE [PRE x TOSLINK_PRE_LEN] [SOF] [LEN SEQ CMD PAYLOAD.. CRC_HI CRC_LO]* IDLE..
+ *   ..IDLE [PRE x TOSLINK_PRE_LEN] [SOF] [LEN SEQ PAYLOAD.. CRC_HI CRC_LO]* IDLE..
  *                                        * bit stream, MSB first, TOSLINK_SYM_BITS per
  *                                          symbol, last symbol zero-padded
  *
@@ -38,16 +38,17 @@ extern "C" {
 #define TOSLINK_PRE_LEN      8 /* resync needs 4 in a bit-level UART model; the rest is margin */
 #define TOSLINK_PRE_MIN_SEEN 2 /* PRE symbols required before SOF is accepted */
 
-#define TOSLINK_HDR_LEN  3 /* LEN, SEQ, CMD */
-#define TOSLINK_CRC_LEN  2
-#define TOSLINK_MAX_RAW  (TOSLINK_HDR_LEN + TOSLINK_MAX_PAYLOAD + TOSLINK_CRC_LEN)
-#define TOSLINK_SYMS(n)  ((8 * (n) + TOSLINK_SYM_BITS - 1) / TOSLINK_SYM_BITS)
-#define TOSLINK_MAX_WIRE (TOSLINK_PRE_LEN + 1 + TOSLINK_SYMS(TOSLINK_MAX_RAW))
+#define TOSLINK_FRAME_MAX 255 /* payload bytes; LEN is one byte */
+#define TOSLINK_HDR_LEN   2   /* LEN, SEQ */
+#define TOSLINK_CRC_LEN   2
+#define TOSLINK_MAX_RAW   (TOSLINK_HDR_LEN + TOSLINK_FRAME_MAX + TOSLINK_CRC_LEN)
+#define TOSLINK_SYMS(n)   ((8 * (n) + TOSLINK_SYM_BITS - 1) / TOSLINK_SYM_BITS)
+#define TOSLINK_MAX_WIRE  (TOSLINK_PRE_LEN + 1 + TOSLINK_SYMS(TOSLINK_MAX_RAW))
 
 #define TOSLINK_LINK_UP_RUN 32 /* consecutive valid symbols that prove the link is up */
 
-/* Writes preamble, SOF and frame into out (>= TOSLINK_MAX_WIRE bytes). Returns 0 if msg->len is too big. */
-size_t toslink_encode(uint8_t seq, const toslink_msg_t *msg, uint8_t *out);
+/* Writes preamble, SOF and frame into out (>= TOSLINK_MAX_WIRE bytes). Returns 0 if len > TOSLINK_FRAME_MAX. */
+size_t toslink_encode(uint8_t seq, const uint8_t *payload, size_t len, uint8_t *out);
 
 /* Encodes raw bytes as data symbols. Returns the number of symbols written. */
 size_t toslink_encode_bytes(const uint8_t *raw, size_t n, uint8_t *out);
@@ -61,6 +62,12 @@ bool toslink_symbol_valid(uint8_t sym);
 /* CRC-16/CCITT-FALSE. */
 uint16_t toslink_crc16(const uint8_t *data, size_t len);
 
+typedef struct {
+    const uint8_t *data; /* valid until the next toslink_parser_feed() */
+    uint8_t len;
+    uint8_t lost; /* frames missing right before this one, from the seq gap */
+} toslink_frame_t;
+
 /* Zero-initialise before use. */
 typedef struct {
     uint8_t pre_seen;
@@ -72,11 +79,11 @@ typedef struct {
     uint8_t raw[TOSLINK_MAX_RAW];
     bool have_seq;
     uint8_t next_seq;
-    toslink_rx_stats_t stats; /* uart_* and link_* fields are left to the caller */
+    toslink_rx_stats_t stats; /* only frame-level fields; the caller owns the rest */
 } toslink_parser_t;
 
-/* Returns true when sym completes a valid frame, which is then stored in *out. */
-bool toslink_parser_feed(toslink_parser_t *p, uint8_t sym, toslink_msg_t *out);
+/* Returns true when sym completes a valid frame, which is then described by *out. */
+bool toslink_parser_feed(toslink_parser_t *p, uint8_t sym, toslink_frame_t *out);
 
 /* Drops any partial frame, e.g. after the UART lost bytes. */
 void toslink_parser_reset(toslink_parser_t *p);
